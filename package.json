@@ -1,0 +1,14 @@
+{
+  "name": "blender-ai-assistant",
+  "version": "1.0.0",
+  "description": "AI-powered Blender assistant using Gemini + Electron + Socket.io",
+  "scripts": {
+    "install:all": "npm install && cd server && npm install && cd ../electron-app && npm install",
+    "start:server": "cd server && node server.js",
+    "start:electron": "cd electron-app && npm start"
+  },
+  "workspaces": [
+    "server",
+    "electron-app"
+  ]
+}
