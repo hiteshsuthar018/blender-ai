@@ -3,6 +3,8 @@
 An AI-powered desktop app that lets you control Blender using natural language prompts.
 Type "Create a cube and a sphere" → AI generates bpy code → Blender executes it in real time.
 
+**Status: experimental local prototype.** This version executes model-generated Python inside Blender; it does not sandbox or validate that code. Only use it in an isolated, disposable environment with a scratch scene, trusted prompts and no sensitive files or credentials accessible to Blender. Do not expose the server to a network or deploy it publicly. The planned safer design uses validated, allowlisted scene actions, a preview and explicit confirmation before execution.
+
 ```
 Prompt → Electron App → Express Server → Gemini AI → Socket.io → Blender
 ```
@@ -208,6 +210,9 @@ The status bar in the Electron app will update to show **"Blender connected (1)"
 
 ## 🔮 Future Improvements (Not in MVP)
 
+- [ ] Replace raw generated Python execution with validated, allowlisted scene actions and explicit confirmation
+- [ ] Restrict server access to loopback and add authenticated client handling
+- [ ] Add automated action-validation and integration tests
 - [ ] Scene memory (send current scene state with each prompt)
 - [ ] Undo/redo support
 - [ ] Save/export generated scripts
