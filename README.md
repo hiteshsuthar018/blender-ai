@@ -1,227 +1,116 @@
-# 🧊 Blender AI Assistant
+# Blender AI Assistant
 
-An AI-powered desktop app that lets you control Blender using natural language prompts.
-Type "Create a cube and a sphere" → AI generates bpy code → Blender executes it in real time.
+A local desktop prototype that translates natural-language modelling requests into **reviewable primitive-addition plans** for Blender, using Electron, Express, Gemini and Socket.IO.
 
-**Status: experimental local prototype.** This version executes model-generated Python inside Blender; it does not sandbox or validate that code. Only use it in an isolated, disposable environment with a scratch scene, trusted prompts and no sensitive files or credentials accessible to Blender. Do not expose the server to a network or deploy it publicly. The planned safer design uses validated, allowlisted scene actions, a preview and explicit confirmation before execution.
+> **Experimental, local-only project.** Never deploy this server publicly. The first release executed raw model-generated Python. This security revision removes that execution route, adds strict allowlists and separate confirmation, binds the server to loopback, and requires a shared token. This is not a sandbox or a defense against hostile local software with access to your token. Use a disposable scene and inspect it before saving.
 
+## What is supported?
+
+| Prompt | Expected preview |
+| --- | --- |
+| Create a cube and sphere | Add two new primitives |
+| Add a torus at the origin | Add a torus |
+| Add a cylinder two units above the origin | Add a cylinder at `[0,0,2]` |
+| Add five spheres at different positions | Add five spheres |
+
+Only **cube, UV sphere, torus and cylinder** creation is supported. No deletion, scene-clearing, arbitrary property modification, scripting, file access, or arbitrary Blender operation names. Locations must be within ±100 units, and size must be between 0.05 and 10. Each plan permits at most 20 actions. Unsupported requests produce an error rather than falling back to generated code.
+
+```mermaid
+flowchart LR
+  UI[Electron renderer] -->|Narrow IPC| Main[Electron main]
+  Main -->|Local authenticated POST| API[Express: preview]
+  API --> Model[Gemini JSON]
+  Model --> Validator[Strict action validation]
+  Validator --> Preview[Expiring server preview]
+  Preview --> UI
+  UI -->|Explicit confirm: preview ID only| Main
+  Main --> Confirm[Express: confirm once]
+  Confirm -->|Authenticated Socket.IO, one listener| Listener[Blender: validate and queue]
+  Listener -->|Main-thread timer| Scene[Fixed bpy primitive operations]
 ```
-Prompt → Electron App → Express Server → Gemini AI → Socket.io → Blender
-```
 
----
+The model's response is treated as untrusted data. The server owns the validated preview and will dispatch it only once, within five minutes, to the same single listener. The Blender listener validates independently before invoking a fixed set of `bpy.ops.mesh` operations on the main thread. A dispatched plan is not an execution receipt; inspect Blender's console and scene. Blender runtime errors can cause partial application, so undo or restore your scratch scene if needed.
 
-## 📁 Project Structure
+## Setup
 
-```
-blender-ai-assistant/
-├── electron-app/
-│   ├── main.js          ← Electron entry point (window creation)
-│   ├── index.html       ← Full UI (prompt input, chat history)
-│   └── package.json
-├── server/
-│   ├── server.js        ← Express + Socket.io + Gemini API
-│   └── package.json
-├── blender/
-│   └── listener.py      ← Run inside Blender (Scripting tab)
-├── .env.example         ← Copy to .env and add your API key
-└── package.json         ← Root workspace file
-```
+### Prerequisites
 
----
+- Node.js 20+ and npm
+- Blender 3.x or 4.x
+- A Gemini API key from your own account (usage may be billed by your provider)
+- `python-socketio[client]` and `requests`, installed into Blender's bundled Python
 
-## ⚙️ Prerequisites
-
-| Tool         | Version  | Download |
-|--------------|----------|----------|
-| Node.js      | 18+      | https://nodejs.org |
-| Blender      | 3.x / 4.x | https://blender.org |
-| Python       | 3.10+    | (bundled with Blender, or standalone) |
-| Gemini API   | —        | https://aistudio.google.com/app/apikey |
-
----
-
-## 🚀 Setup Instructions
-
-### Step 1 — Clone / Download the project
+Clone the repository and install the existing dependencies:
 
 ```bash
-cd blender-ai-assistant
-```
-
-### Step 2 — Configure environment variables
-
-```bash
+git clone https://github.com/hiteshsuthar018/blender-ai.git
+cd blender-ai
+npm install
 cp .env.example server/.env
 ```
 
-Open `server/.env` and set your Gemini API key:
-
-```env
-GEMINI_API_KEY=AIza...your_key_here
-PORT=3001
-```
-
-### Step 3 — Install Node.js dependencies
-
-**Install server dependencies:**
-```bash
-cd server
-npm install
-```
-
-**Install Electron dependencies:**
-```bash
-cd ../electron-app
-npm install
-```
-
----
-
-### Step 4 — Install Python dependencies for Blender
-
-Blender uses its own bundled Python. You need to install `python-socketio` into it.
-
-**Find Blender's Python:**
-
-- **Windows:** `C:\Program Files\Blender Foundation\Blender 4.x\4.x\python\bin\python.exe`
-- **macOS:** `/Applications/Blender.app/Contents/Resources/4.x/python/bin/python3.11`
-- **Linux:** `/usr/share/blender/4.x/python/bin/python3.11`
-
-**Install the package:**
+Generate a local authentication token:
 
 ```bash
-# Windows example:
-"C:\Program Files\Blender Foundation\Blender 4.x\4.x\python\bin\python.exe" -m pip install python-socketio[client] requests
-
-# macOS example:
-/Applications/Blender.app/Contents/Resources/4.x/python/bin/python3.11 -m pip install "python-socketio[client]" requests
-
-# Linux example:
-/usr/share/blender/4.x/python/bin/python3.11 -m pip install "python-socketio[client]" requests
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
 ```
 
-> ⚠️ Replace `4.x` with your actual Blender version number.
+Fill in `server/.env` with your own Gemini API key and the generated 64-character hex token. The default model is the existing prototype's Gemini Flash preview model; set `GEMINI_MODEL` to a currently available compatible model in your account if needed. Do not commit your key or token.
 
----
-
-## ▶️ Running the App
-
-You need **3 terminals / processes** running simultaneously:
-
-### Terminal 1 — Start the Backend Server
+The server, Electron and Blender must use the **same token and port**. Electron and Blender read `BLENDER_AI_TOKEN` (and optional `PORT`) from their process environments. Start these from a terminal with the environment set. For example, on Linux or macOS, in each relevant terminal:
 
 ```bash
-cd server
-node server.js
+read -rsp 'Local token: ' BLENDER_AI_TOKEN; echo
+export BLENDER_AI_TOKEN
+export PORT=3001
 ```
 
-Expected output:
-```
-🚀 Blender AI Server running on http://localhost:3001
-   Waiting for Blender listener & Electron app...
-```
+Use the token already placed in `server/.env`. On Windows PowerShell, set `$env:BLENDER_AI_TOKEN` and `$env:PORT` in the shell that starts the process, using the same local value. Do not paste tokens into source files.
 
----
-
-### Terminal 2 — Start the Electron App
+Install Python dependencies using the Python interpreter bundled with Blender:
 
 ```bash
-cd electron-app
-npm start
+/path/to/blender-python -m pip install "python-socketio[client]" requests
 ```
 
-The desktop window will open showing the prompt UI.
+Replace that path with your actual Blender Python executable. If Blender's bundled Python does not have pip, consult Blender's documentation for its Python environment. No machine-specific site-packages path is embedded in the listener anymore.
 
----
+### Run the local app
 
-### Terminal 3 — Run the Blender Listener
+1. From the repository root, `npm run start:server`. It must print the loopback address `http://127.0.0.1:3001`.
+2. Start Blender from a token-configured terminal (for example `blender` on Linux or the Blender application executable on Windows/macOS). Open `blender/listener.py` in the Scripting workspace and choose **Run Script**. Use Object Mode. Restart Blender if updating from the older raw-code listener; don't run both versions together.
+3. From another token-configured terminal at the repository root, `npm run start:electron`.
+4. Wait for the status bar to show exactly one listener, enter a supported prompt and select **Preview**. Review the JSON plan, then select **Confirm & send to Blender**, or discard the preview. No generation request alone modifies the scene.
 
-1. Open **Blender**
-2. Switch to the **Scripting** workspace (top menu)
-3. Click **"Open"** and load `blender/listener.py`
-   — OR — click **"New"** and paste the contents of `listener.py`
-4. Click **"Run Script"** (▶ button)
+The desktop renderer uses restricted IPC, context isolation and sandboxing; the token remains in Electron's main process. The backend does not allow wildcard CORS and rejects unauthenticated API and Socket.IO clients.
 
-Blender's system console should show:
-```
-[Blender Listener] 🔌 Connecting to http://localhost:3001 ...
-[Blender Listener] ✅ Connected to server!
-[Blender Listener] Waiting for code...
-```
+## Tests
 
-The status bar in the Electron app will update to show **"Blender connected (1)"**.
+No API key or model call is needed for validation tests:
 
----
-
-## 🎯 Example Prompts
-
-| Prompt | What happens in Blender |
-|--------|------------------------|
-| `Create a cube and a sphere` | Adds a cube + UV sphere to the scene |
-| `Add a torus in the center` | Adds a torus at origin |
-| `Clear all objects from the scene` | Deletes all mesh objects |
-| `Create a cylinder and move it 2 units up` | Adds cylinder, moves it on Z axis |
-| `Add 5 random spheres` | Adds 5 spheres at various positions |
-
----
-
-## 🔧 Troubleshooting
-
-**"Server offline" in Electron app**
-→ Make sure `node server.js` is running in the server/ folder.
-
-**"No Blender listener connected"**
-→ Run `listener.py` inside Blender's Scripting tab. Check Blender's console for errors.
-
-**`ModuleNotFoundError: No module named 'socketio'`**
-→ Install `python-socketio` using Blender's bundled Python (see Step 4 above).
-→ Alternatively, add a `sys.path.insert()` at the top of `listener.py` pointing to your Python site-packages.
-
-**Gemini API errors**
-→ Double-check your `GEMINI_API_KEY` in `server/.env`.
-→ The server auto-falls back from `gemini-2.0-flash-preview` to `gemini-1.5-flash`.
-
-**Blender freezes when running the script**
-→ The listener runs in a background thread — Blender should NOT freeze. If it does, check that you're using the `threading` approach in listener.py (it's already set up correctly).
-
----
-
-## 🏗️ Architecture
-
-```
-┌─────────────────┐     POST /generate      ┌──────────────────────┐
-│  Electron App   │ ──────────────────────► │   Express Server     │
-│  (index.html)   │ ◄────────────────────── │   (server.js)        │
-└─────────────────┘     {code, status}       └──────────┬───────────┘
-                                                         │
-                                              Gemini API │ generateContent()
-                                                         │
-                                             Socket.io   │ emit("run-code")
-                                                         ▼
-                                             ┌──────────────────────┐
-                                             │   Blender Listener   │
-                                             │   (listener.py)      │
-                                             │   exec(bpy_code)     │
-                                             └──────────────────────┘
+```bash
+npm --workspace server test
+python3 -m unittest discover -s blender -p 'test_*.py'
 ```
 
----
+Optional actual Blender smoke test; it creates four primitive meshes in a fresh factory scene and verifies that all original objects remain:
 
-## 🔮 Future Improvements (Not in MVP)
+```bash
+blender --background --factory-startup --python-exit-code 1 --python blender/smoke_test.py
+```
 
-- [ ] Replace raw generated Python execution with validated, allowlisted scene actions and explicit confirmation
-- [ ] Restrict server access to loopback and add authenticated client handling
-- [ ] Add automated action-validation and integration tests
-- [ ] Scene memory (send current scene state with each prompt)
-- [ ] Undo/redo support
-- [ ] Save/export generated scripts
-- [ ] Multi-model support (GPT-4, local LLMs)
-- [ ] Blender addon packaging (`.zip` installable)
-- [ ] Render preview in Electron sidebar
+The tests cover allowlist acceptance, invalid/extra keys, unsafe action types, numeric bounds, count limits, token matching, immutable one-time previews, expiry, discard, listener changes, and validation before scene mutation. Offline route-contract tests execute the server entry point with substituted model and transport dependencies. They do not exercise Gemini's live API or establish that every Blender version and operating system has been tested.
 
----
+## Remaining work
 
-## 📄 License
+- Confirmed execution acknowledgements and per-action results
+- Explicit scene-target identity and controlled undo/rollback
+- End-to-end live Gemini, Electron and Socket.IO tests across operating systems
+- Additional safe modelling operations with validation and appropriate previews
+- Blender addon packaging
 
-MIT — use freely, build something cool.
+This revision includes AI-assisted maintenance and is offered for review; it is not a claim of production readiness.
+
+## License
+
+MIT (as documented in the original project).
