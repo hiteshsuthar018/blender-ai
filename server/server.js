@@ -1,160 +1,123 @@
-/**
- * server.js — Blender AI Assistant Backend
- * Handles: Gemini API calls, Socket.io relay to Blender
- */
+"use strict";
 
-require("dotenv").config();
+const path = require("node:path");
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
-const cors = require("cors");
 const { GoogleGenAI } = require("@google/genai");
+const { parsePlan, validToken, matchesToken, PreviewStore } = require("./scene-actions");
 
-// ─── App Setup ───────────────────────────────────────────────────────────────
+const HOST = "127.0.0.1";
+const PORT = Number(process.env.PORT || 3001);
+const token = process.env.BLENDER_AI_TOKEN;
+if (!validToken(token)) {
+  throw new Error("Set BLENDER_AI_TOKEN to a randomly generated 64-character hex value.");
+}
+if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) {
+  throw new Error("PORT must be an integer between 1024 and 65535.");
+}
+if (!process.env.GEMINI_API_KEY) throw new Error("Set GEMINI_API_KEY.");
+
 const app = express();
 const httpServer = http.createServer(app);
-
-// Socket.io — allow both Electron app and Blender to connect
-const io = new Server(httpServer, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"],
-  },
-});
-
-app.use(cors());
-app.use(express.json());
-
-// ─── Gemini Setup ────────────────────────────────────────────────────────────
+// No wildcard CORS; the Electron main process and native Blender client do
+// not need cross-origin access. Authentication is required for both transports.
+const io = new Server(httpServer, { maxHttpBufferSize: 16 * 1024 });
 const genAI = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
-// ─── Track connected Blender clients ─────────────────────────────────────────
+const previews = new PreviewStore();
 const blenderClients = new Set();
 
+app.use((req, res, next) => {
+  const supplied = req.get("authorization") || "";
+  if (!supplied.startsWith("Bearer ") || !matchesToken(supplied.slice(7), token)) {
+    return res.status(401).json({ error: "Unauthorized local client." });
+  }
+  next();
+});
+app.use(express.json({ limit: "8kb" }));
+
+io.use((socket, next) => {
+  if (!matchesToken(socket.handshake.auth?.token, token)) {
+    return next(new Error("Unauthorized local client."));
+  }
+  next();
+});
 io.on("connection", (socket) => {
-  console.log(`[Socket.io] Client connected: ${socket.id}`);
-
-  // Blender registers itself with this event
-  socket.on("blender-ready", () => {
-    blenderClients.add(socket.id);
-    console.log(`[Socket.io] Blender listener registered: ${socket.id}`);
-  });
-
-  socket.on("disconnect", () => {
-    blenderClients.delete(socket.id);
-    console.log(`[Socket.io] Client disconnected: ${socket.id}`);
-  });
+  socket.on("blender-ready", () => blenderClients.add(socket.id));
+  socket.on("disconnect", () => blenderClients.delete(socket.id));
 });
 
-// ─── Helper: Clean AI response ────────────────────────────────────────────────
-function cleanCode(raw) {
-  // Strip markdown code fences if Gemini wraps in ```python ... ```
-  let code = raw
-    .replace(/^```(?:python)?\s*/i, "")
-    .replace(/```\s*$/i, "")
-    .trim();
+const MODEL = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
+const systemInstruction = `Translate a modelling prompt into a JSON object with this exact shape:
+{"actions":[{"type":"add_primitive","primitive":"cube","location":[0,0,0],"size":1}]}
+Allowed primitives: cube, uv_sphere, torus, cylinder.
+Only add primitives, at most 20. Location has exactly 3 numbers between -100 and 100;
+size is a number between 0.05 and 10. All fields are required. No other fields.
+Do not clear, delete, modify existing objects, access files, write Python or attempt
+unsupported actions. If the prompt cannot be represented exactly, return {"actions":[]}.
+Return JSON only. The user will preview and confirm before any scene changes.`;
 
-  // Safety: always ensure bpy is imported
-  if (!code.includes("import bpy")) {
-    code = "import bpy\n" + code;
-  }
-
-  return code;
+function singleListener() {
+  return blenderClients.size === 1 ? [...blenderClients][0] : null;
 }
 
-// ─── POST /generate ───────────────────────────────────────────────────────────
 app.post("/generate", async (req, res) => {
-  const { prompt } = req.body;
-
-  if (!prompt || prompt.trim() === "") {
-    return res.status(400).json({ error: "Prompt is required." });
+  const prompt = req.body?.prompt;
+  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 1000) {
+    return res.status(400).json({ error: "Prompt must contain 1 to 1000 characters." });
   }
-
-  console.log(`[Generate] Prompt received: "${prompt}"`);
-
-  // Build the system instruction for Gemini
-  const systemInstruction = `You are a Blender Python (bpy) code generator.
-Your ONLY job is to write valid Blender Python scripts.
-
-Rules:
-- Always start with: import bpy
-- Only output raw Python code — NO explanations, NO markdown, NO backticks
-- Keep code minimal and working
-- For creating objects, always use bpy.ops or bpy.data
-- Clear scene before adding objects unless told otherwise
-- Use bpy.context.scene.collection.objects.link() when needed`;
-
-  const userPrompt = `Write a Blender Python script to: ${prompt}`;
-
+  const listenerId = singleListener();
+  if (!listenerId) return res.status(409).json({ error: "Connect exactly one Blender listener." });
+  let response;
   try {
-    // Try gemini-2.0-flash-preview first, fall back to gemini-1.5-flash
-    let modelName = "gemini-3-flash-preview";
-    let response;
-
-    try {
-      response = await genAI.models.generateContent({
-        model: modelName,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature: 0.2, // Low temp = more deterministic code
-        },
-      });
-    } catch (modelErr) {
-      console.warn(
-        `[Generate] ${modelName} failed, falling back to gemini-1.5-flash`
-      );
-      modelName = "gemini-1.5-flash";
-      response = await genAI.models.generateContent({
-        model: modelName,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature: 0.2,
-        },
-      });
-    }
-
-    const rawCode = response.text;
-    const cleanedCode = cleanCode(rawCode);
-
-    console.log(`[Generate] Code generated (${modelName}):\n${cleanedCode}\n`);
-
-    // ── Emit to all connected Blender clients ──
-    if (blenderClients.size === 0) {
-      console.warn("[Generate] No Blender clients connected — code not sent.");
-    } else {
-      blenderClients.forEach((clientId) => {
-        io.to(clientId).emit("run-code", cleanedCode);
-      });
-      console.log(
-        `[Generate] Code emitted to ${blenderClients.size} Blender client(s).`
-      );
-    }
-
-    return res.json({
-      success: true,
-      code: cleanedCode,
-      blenderConnected: blenderClients.size > 0,
-      model: modelName,
+    response = await genAI.models.generateContent({
+      model: MODEL, contents: prompt,
+      config: { systemInstruction, temperature: 0.2, responseMimeType: "application/json" },
     });
-  } catch (err) {
-    console.error("[Generate] Error:", err.message);
-    return res.status(500).json({ error: err.message });
+  } catch {
+    // Avoid reflecting upstream errors, credentials or model text to clients.
+    return res.status(502).json({ error: "Model request failed." });
+  }
+  try {
+    if (singleListener() !== listenerId) {
+      return res.status(409).json({ error: "Blender listener changed; generate another preview." });
+    }
+    return res.json({ ...previews.create(parsePlan(response.text), listenerId), model: MODEL });
+  } catch {
+    return res.status(422).json({ error: "No valid supported scene actions. Try adding a few simple primitives." });
   }
 });
 
-// ─── GET /status ─────────────────────────────────────────────────────────────
-app.get("/status", (req, res) => {
-  res.json({
-    server: "running",
-    blenderClients: blenderClients.size,
-  });
+app.post("/confirm", (req, res) => {
+  const id = req.body?.id;
+  if (typeof id !== "string" || !/^[\da-f-]{36}$/i.test(id) ||
+      Object.keys(req.body).length !== 1) {
+    return res.status(400).json({ error: "Confirmation requires only the preview ID." });
+  }
+  const listenerId = singleListener();
+  if (!listenerId) return res.status(409).json({ error: "Connect exactly one Blender listener." });
+  try {
+    const plan = previews.consume(id, listenerId);
+    io.to(listenerId).emit("apply-actions", { id, plan });
+    // This means the plan was dispatched, not that Blender has executed it.
+    return res.json({ dispatched: true });
+  } catch {
+    return res.status(409).json({ error: "Preview expired, already used, or Blender listener changed." });
+  }
 });
 
-// ─── Start ───────────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3001;
-httpServer.listen(PORT, () => {
-  console.log(`\n🚀 Blender AI Server running on http://localhost:${PORT}`);
-  console.log(`   Waiting for Blender listener & Electron app...\n`);
+app.post("/discard", (req, res) => {
+  if (typeof req.body?.id === "string") previews.discard(req.body.id);
+  res.json({ discarded: true });
+});
+app.get("/status", (_req, res) => {
+  res.json({ server: "running", blenderClients: blenderClients.size });
+});
+app.use((err, _req, res, _next) => {
+  res.status(err.status === 413 ? 413 : 400).json({ error: "Invalid request." });
+});
+
+httpServer.listen(PORT, HOST, () => {
+  console.log(`Blender AI Server listening locally at http://${HOST}:${PORT}`);
 });
