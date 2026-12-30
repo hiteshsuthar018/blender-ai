@@ -4,10 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Blender AI Assistant</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
   <style>
-    /* ── Fonts ── */
-    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&family=Syne:wght@400;600;700;800&display=swap');
-
     /* ── Reset & Base ── */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -436,7 +434,7 @@
     <div class="empty-state" id="emptyState">
       <div class="empty-icon">🧊</div>
       <div class="empty-title">Ready to sculpt</div>
-      <div class="empty-sub">Type a prompt below or use a quick action to generate Blender code</div>
+      <div class="empty-sub">Type a prompt below or use a quick action to preview new Blender primitives</div>
     </div>
 
     <!-- Thinking indicator -->
@@ -444,7 +442,7 @@
       <div class="thinking-dots">
         <span></span><span></span><span></span>
       </div>
-      Generating bpy code...
+      Preparing scene plan...
     </div>
   </div>
 
@@ -455,7 +453,6 @@
       <button class="quick-btn" onclick="quickSend('Add a cube to the scene')">+ Cube</button>
       <button class="quick-btn" onclick="quickSend('Add a UV sphere to the scene')">+ Sphere</button>
       <button class="quick-btn" onclick="quickSend('Add a torus to the scene')">+ Torus</button>
-      <button class="quick-btn" onclick="quickSend('Clear all objects from the scene')">Clear</button>
       <button class="quick-btn" onclick="quickSend('Add a cylinder in the center of the scene')">+ Cylinder</button>
     </div>
 
@@ -465,12 +462,12 @@
         id="promptInput"
         class="prompt-input"
         placeholder="e.g. Create a cube and a sphere..."
-        rows="1"
+        rows="1" maxlength="1000"
         onkeydown="handleKey(event)"
         oninput="autoResize(this)"
       ></textarea>
       <button class="generate-btn" id="generateBtn" onclick="generate()">
-        Run ▶
+        Preview
       </button>
     </div>
   </div>
@@ -478,15 +475,14 @@
 </div>
 
 <script>
-  const { ipcRenderer } = require('electron');
-
-  const SERVER = 'http://localhost:3001';
+  const api = window.sceneAPI;
+  let pendingPreview = null;
   let isGenerating = false;
   let messageCount = 0;
 
   // ── Window Controls ──────────────────────────────────────────────────────
-  function minimize() { ipcRenderer.send('window-minimize'); }
-  function closeApp() { ipcRenderer.send('window-close'); }
+  function minimize() { api.minimize(); }
+  function closeApp() { api.close(); }
 
   // ── Status Check ─────────────────────────────────────────────────────────
   async function checkStatus() {
@@ -497,15 +493,16 @@
     text.textContent = 'Checking...';
 
     try {
-      const res  = await fetch(`${SERVER}/status`, { signal: AbortSignal.timeout(3000) });
-      const data = await res.json();
+      const res = await api.status();
+      if (!res.ok) throw new Error('Local authentication failed');
+      const data = res.data;
 
-      if (data.blenderClients > 0) {
+      if (data.blenderClients === 1) {
         dot.className    = 'status-dot connected';
         text.textContent = `Server OK · Blender connected (${data.blenderClients})`;
       } else {
         dot.className    = 'status-dot checking';
-        text.textContent = 'Server OK · No Blender listener';
+        text.textContent = data.blenderClients > 1 ? 'Multiple Blender listeners · leave exactly one' : 'Server OK · No Blender listener';
       }
     } catch {
       dot.className    = 'status-dot disconnected';
@@ -550,11 +547,11 @@
     if (showCopy && type === 'code') {
       const copyBtn = document.createElement('button');
       copyBtn.className = 'copy-btn';
-      copyBtn.textContent = '⎘ copy code';
+      copyBtn.textContent = '⎘ copy plan';
       copyBtn.onclick = () => {
         navigator.clipboard.writeText(content);
         copyBtn.textContent = '✓ copied!';
-        setTimeout(() => { copyBtn.textContent = '⎘ copy code'; }, 2000);
+        setTimeout(() => { copyBtn.textContent = '⎘ copy plan'; }, 2000);
       };
       div.appendChild(copyBtn);
     }
@@ -562,6 +559,7 @@
     // Insert before thinking indicator
     history.insertBefore(div, thinking);
     history.scrollTop = history.scrollHeight;
+    return div;
   }
 
   function setThinking(visible) {
@@ -572,9 +570,8 @@
 
   // ── Generate ──────────────────────────────────────────────────────────────
   async function generate() {
-    if (isGenerating) return;
-
-    const input  = document.getElementById('promptInput');
+    if (isGenerating || pendingPreview) return;
+    const input = document.getElementById('promptInput');
     const prompt = input.value.trim();
     if (!prompt) return;
 
@@ -582,46 +579,65 @@
     document.getElementById('generateBtn').disabled = true;
     input.value = '';
     autoResize(input);
-
-    // Show user message
     addMessage('user', '▸ you', prompt);
     setThinking(true);
-
     try {
-      const res  = await fetch(`${SERVER}/generate`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ prompt }),
-      });
-
-      const data = await res.json();
-      setThinking(false);
-
+      const res = await api.generate(prompt);
+      const data = res.data;
       if (!res.ok) {
         addMessage('error', '✕ error', data.error || 'Unknown error');
         return;
       }
+      const row = addMessage('code', 'Scene plan · not yet applied',
+          JSON.stringify(data.plan, null, 2), { showCopy: true });
+      addMessage('info', 'Review', 'Only the exact shown plan will be sent. Confirm within 5 minutes, or discard.');
+      pendingPreview = data.id;
+      const confirmBtn = document.createElement('button');
+      confirmBtn.className = 'generate-btn';
+      confirmBtn.textContent = 'Confirm & send to Blender';
+      const discardBtn = document.createElement('button');
+      discardBtn.className = 'quick-btn';
+      discardBtn.textContent = 'Discard preview';
+      row.appendChild(confirmBtn);
+      row.appendChild(discardBtn);
 
-      // Show generated code
-      addMessage('code', '⬡ bpy code', data.code, { showCopy: true });
-
-      // Show execution status
-      if (data.blenderConnected) {
-        addMessage('success', '✓ blender', `Code sent to Blender (model: ${data.model})`);
-      } else {
-        addMessage('info', '⚠ warning', 'Code generated but no Blender listener connected. Run listener.py in Blender.');
+      async function finish(confirmed) {
+        if (pendingPreview !== data.id || isGenerating) return;
+        isGenerating = true;
+        confirmBtn.disabled = true;
+        discardBtn.disabled = true;
+        try {
+          const result = confirmed ? await api.confirm(data.id) : await api.discard(data.id);
+          if (!result.ok) {
+            addMessage('error', '✕ error', result.data.error || 'Could not complete request');
+          } else {
+            addMessage('info', 'Scene plan', confirmed
+              ? 'Plan dispatched to Blender. Inspect the scene and Blender console for execution status.'
+              : 'Preview discarded. No plan dispatched.');
+          }
+        } catch {
+          addMessage('error', '✕ error', 'Request failed or outcome is uncertain. Inspect Blender before retrying.');
+        } finally {
+          pendingPreview = null;
+          isGenerating = false;
+          document.getElementById('generateBtn').disabled = false;
+          confirmBtn.remove();
+          discardBtn.remove();
+        }
       }
-
-    } catch (err) {
-      setThinking(false);
-      addMessage('error', '✕ error', `Could not reach server: ${err.message}`);
+      confirmBtn.onclick = () => finish(true);
+      discardBtn.onclick = () => finish(false);
+    } catch {
+      addMessage('error', '✕ error', 'Could not reach local server.');
     } finally {
+      setThinking(false);
       isGenerating = false;
-      document.getElementById('generateBtn').disabled = false;
+      document.getElementById('generateBtn').disabled = !!pendingPreview;
     }
   }
 
   function quickSend(text) {
+    if (isGenerating || pendingPreview) return;
     document.getElementById('promptInput').value = text;
     generate();
   }
